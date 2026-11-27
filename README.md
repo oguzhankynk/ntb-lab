@@ -4,15 +4,17 @@ Two Linux VMs connected by a virtual NTB, and a small kernel module that
 lets ordinary programs use the link: shared memory both ways, doorbells and
 DMA, from user space.
 
-```
-   VM a                                         VM b
- ┌───────────────────────┐                ┌───────────────────────┐
- │ your program          │                │ your program          │
- │   mmap /dev/ntb_seg0  │                │   mmap /dev/ntb_seg0  │
- │ ntb_seg               │                │ ntb_seg               │
- │ ntb_hw_qntb           │                │ ntb_hw_qntb           │
- └──────────┬────────────┘                └────────────┬──────────┘
-            └──────── qntb device (QEMU) ──────────────┘
+```mermaid
+flowchart LR
+    subgraph A["VM a"]
+        direction TB
+        a1["your program<br/>mmap /dev/ntb_seg0"] --- a2["ntb_seg"] --- a3["ntb_hw_qntb"]
+    end
+    subgraph B["VM b"]
+        direction TB
+        b1["your program<br/>mmap /dev/ntb_seg0"] --- b2["ntb_seg"] --- b3["ntb_hw_qntb"]
+    end
+    a3 <-->|qntb device in QEMU| b3
 ```
 
 The virtual NTB comes from [qemu-ntb](https://github.com/oguzhankynk/qemu-ntb).
