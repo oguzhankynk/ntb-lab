@@ -79,5 +79,20 @@ else
 fi
 barrier reload
 
+# A's NTB device goes away (driver unbind) while a process has the window
+# mapped and keeps writing: the process gets SIGBUS, the kernel stays clean.
+if [ "$ME" = a ]; then
+    $T stream 10 & sp=$!
+    sleep 1
+    DEV=$(basename "$(readlink -f /sys/class/misc/ntb_seg0/device/..)" 2>/dev/null)
+    [ -n "$DEV" ] || DEV=$(ls /sys/bus/pci/drivers/ntb_hw_qntb | grep : | head -n 1)
+    echo "$DEV" > /sys/bus/pci/drivers/ntb_hw_qntb/unbind && pass "unbind with a mapped writer" ||
+        fail "unbind"
+    wait $sp; rc=$?
+    [ $rc = 135 ] && pass "writer got SIGBUS" || fail "writer exit $rc (want 135, SIGBUS)"
+    [ ! -e /dev/ntb_seg0 ] && pass "device node gone" || fail "device node still there"
+fi
+barrier unbind
+
 rmmod ntb_seg && pass "rmmod ntb_seg" || fail "rmmod ntb_seg"
 log "RESULT: $FAILS failures"

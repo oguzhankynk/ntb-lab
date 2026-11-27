@@ -12,8 +12,9 @@ can write through the NTB. Each side sees the peer's local segment as its
 the memory is divided and who writes where is up to the application.
 
 The link is ready for use when both modules are loaded and the NTB link is
-up. The modules then exchange their segment sizes (three scratchpads and the
-highest doorbell bit are used for that) and set `NTB_SEG_PEER_READY`.
+up. The modules then exchange their segment sizes (four scratchpads and the
+highest doorbell bit are used for that, with retries until the peer
+acknowledges) and set `NTB_SEG_PEER_READY`.
 
 ## Module parameters
 
@@ -26,14 +27,17 @@ highest doorbell bit are used for that) and set `NTB_SEG_PEER_READY`.
 
 | Offset | Region | Notes |
 |---|---|---|
-| `NTB_SEG_MMAP_LOCAL` | local segment | Normal cached memory. Available once the link has been up once |
+| `NTB_SEG_MMAP_LOCAL` | local segment | DMA-coherent memory (cached on x86). Available once the link has been up once |
 | `NTB_SEG_MMAP_REMOTE` | remote segment | The outbound memory window, write-combining. Usable when `PEER_READY`; stores are dropped while it is not |
 | `NTB_SEG_MMAP_STAGING` | DMA staging buffer | Source for `NTB_SEG_IOC_DMA_WRITE` |
 
-Map each region from its start, at most its size. The module cannot be
-unloaded while a file is open. If the NTB device itself goes away (driver
-unbind, hot unplug), all mappings are torn down and touching them raises
-`SIGBUS`.
+Map each region from its start, at most its size, with `MAP_SHARED`. The
+offsets fit a 32-bit `off_t`; regions are limited to 512 MiB (local,
+staging) and 1 GiB (remote). The module cannot be unloaded while a file is
+open. If the NTB device itself goes away (driver unbind, hot unplug), the
+remote mapping is torn down and touching it raises `SIGBUS`; the local
+segment and the staging buffer stay valid memory until the last file is
+closed, but the peer can no longer write them.
 
 ## ioctls
 
@@ -76,6 +80,6 @@ of a device share one event stream; give it to one reader.
 ## Requirements
 
 `ntb_seg` binds to an NTB device with one peer, at least one memory window,
-three scratchpads and two doorbell bits. DMA needs a dmaengine channel
+four scratchpads and two doorbell bits (numbered from 0, without gaps). DMA needs a dmaengine channel
 provided by the NTB device itself (`ntb_hw_qntb` has one); without it the
 DMA ioctls return `EOPNOTSUPP`.

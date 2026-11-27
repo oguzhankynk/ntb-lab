@@ -24,10 +24,16 @@
 
 #define NTB_SEG_ABI_VERSION	1
 
-/* mmap offsets: one region each, mapped from its start */
+/*
+ * mmap offsets: one region each, mapped from its start. All below 2 GiB, so
+ * they fit a 32-bit off_t; the limits are the largest sizes they allow.
+ */
 #define NTB_SEG_MMAP_LOCAL	0x00000000ULL
-#define NTB_SEG_MMAP_REMOTE	0x40000000ULL
-#define NTB_SEG_MMAP_STAGING	0x80000000ULL
+#define NTB_SEG_MMAP_REMOTE	0x20000000ULL
+#define NTB_SEG_MMAP_STAGING	0x60000000ULL
+#define NTB_SEG_MAX_LOCAL	0x20000000ULL	/* 512 MiB */
+#define NTB_SEG_MAX_REMOTE	0x40000000ULL	/* 1 GiB */
+#define NTB_SEG_MAX_STAGING	0x20000000ULL	/* 512 MiB */
 
 /* ntb_seg_info.flags */
 #define NTB_SEG_LINK_UP		(1U << 0)	/* the NTB link is up */
