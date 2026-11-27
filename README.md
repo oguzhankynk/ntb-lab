@@ -54,6 +54,24 @@ both directions with data verification, doorbells, round-trip latency,
 throughput, and the peer unloading and reloading the module while the other
 side keeps writing.
 
+## pushseg over NTB
+
+[pushseg](https://github.com/oguzhankynk/pushseg) has an `ntb` backend on top of
+`ntb_seg`. `tests/t-pushseg.sh` runs its ping-pong example between the two VMs:
+
+```sh
+PUSHSEG=/path/to/pushseg scripts/run-test.sh tests/t-pushseg.sh
+```
+
+| Setup | Round trip (median) | 1 MiB writes |
+|---|---|---|
+| QEMU device, fast windows | 0.16 µs | 2.7 GB/s |
+| QEMU device, message path (`dma_threshold = 0`) | 105 µs | 470 MB/s |
+| `ntbd` (`dma_threshold = 0`) | 60 µs | 2.0 GB/s |
+
+Both VMs run on one laptop, so with fast windows the "link" is shared memory;
+real NTB hardware adds its PCIe latency.
+
 ## License
 
 The kernel module and its header are GPL-2.0-only (the header with the

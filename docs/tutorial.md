@@ -144,6 +144,10 @@ repeats; `tests/t-seg.sh` does exactly this.
 
 ## 8. Run the tests
 
+`tests/t-pushseg.sh` runs a ping-pong of [pushseg](https://github.com/oguzhankynk/pushseg)
+over its `ntb` backend; set `PUSHSEG` to a pushseg checkout.
+
+
 ```sh
 scripts/run-test.sh tests/t-seg.sh              # QEMU device, fast windows
 FAST_MW=off scripts/run-test.sh tests/t-seg.sh  # message path
