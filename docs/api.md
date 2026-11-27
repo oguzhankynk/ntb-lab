@@ -1,0 +1,81 @@
+# ntb_seg API
+
+`ntb_seg` creates `/dev/ntb_segN` for every NTB device it binds to. The
+interface is defined in `include/uapi/linux/ntb_seg.h`; this page explains
+it.
+
+## Model
+
+Each side has one **local segment**: memory in its own RAM that the peer
+can write through the NTB. Each side sees the peer's local segment as its
+**remote segment**. There is no protocol on top: what the bytes mean, how
+the memory is divided and who writes where is up to the application.
+
+The link is ready for use when both modules are loaded and the NTB link is
+up. The modules then exchange their segment sizes (three scratchpads and the
+highest doorbell bit are used for that) and set `NTB_SEG_PEER_READY`.
+
+## Module parameters
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `seg_size` | 1 MiB | Local segment size; capped by the memory window size |
+| `staging_size` | 1 MiB | DMA staging buffer; 0 disables DMA |
+
+## mmap
+
+| Offset | Region | Notes |
+|---|---|---|
+| `NTB_SEG_MMAP_LOCAL` | local segment | Normal cached memory. Available once the link has been up once |
+| `NTB_SEG_MMAP_REMOTE` | remote segment | The outbound memory window, write-combining. Usable when `PEER_READY`; stores are dropped while it is not |
+| `NTB_SEG_MMAP_STAGING` | DMA staging buffer | Source for `NTB_SEG_IOC_DMA_WRITE` |
+
+Map each region from its start, at most its size. The module cannot be
+unloaded while a file is open. If the NTB device itself goes away (driver
+unbind, hot unplug), all mappings are torn down and touching them raises
+`SIGBUS`.
+
+## ioctls
+
+| ioctl | Argument | Effect |
+|---|---|---|
+| `NTB_SEG_IOC_INFO` | `struct ntb_seg_info *` | Sizes, flags, doorbell count, `link_gen` |
+| `NTB_SEG_IOC_RING` | `__u64 *` bits | Orders earlier stores, then rings the peer's doorbells. Only bits below `db_count` |
+| `NTB_SEG_IOC_FLUSH` | — | Makes earlier stores to the remote segment visible there (a non-posted read across the link) |
+| `NTB_SEG_IOC_DMA_WRITE` | `struct ntb_seg_dma *` | Queues a copy from the staging buffer into the remote segment and returns |
+| `NTB_SEG_IOC_DMA_WAIT` | — | Waits for every copy queued through this file descriptor; `-EIO` if one failed |
+
+Errors: `ENODEV` after the device is gone, `ENOTCONN` for DMA while the
+peer is not ready, `EOPNOTSUPP` for DMA without an engine, `EINVAL` for
+ranges outside a region.
+
+## Events
+
+`read()` returns one `struct ntb_seg_event` at a time and blocks unless the
+file is non-blocking; `poll()` reports `POLLIN` when an event is waiting and
+`POLLHUP` once the device is gone (then `read()` returns 0).
+
+| Type | `value` |
+|---|---|
+| `NTB_SEG_EV_DOORBELL` | The doorbell bits the peer rang since the last such event |
+| `NTB_SEG_EV_LINK` | `ntb_seg_info.flags` after a link or readiness change |
+
+Doorbells from several rings are merged into one event, like hardware
+doorbells: a bit says "at least once since you last looked". All open files
+of a device share one event stream; give it to one reader.
+
+## Ordering
+
+- Stores to the remote segment followed by `NTB_SEG_IOC_RING`: the peer sees
+  the data when it sees the doorbell.
+- DMA: data of a copy is in the peer's memory when `NTB_SEG_IOC_DMA_WAIT`
+  returns. Ring the doorbell after that.
+- Stores to the remote segment from several threads have no order with
+  each other unless the application provides one.
+
+## Requirements
+
+`ntb_seg` binds to an NTB device with one peer, at least one memory window,
+three scratchpads and two doorbell bits. DMA needs a dmaengine channel
+provided by the NTB device itself (`ntb_hw_qntb` has one); without it the
+DMA ioctls return `EOPNOTSUPP`.

@@ -1,0 +1,77 @@
+/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
+/*
+ * ntb_seg: user-space access to an NTB link.
+ *
+ * Each NTB device gets a character device /dev/ntb_segN. Through it a
+ * process can:
+ *
+ *   - mmap its local segment (NTB_SEG_MMAP_LOCAL): memory the peer can write
+ *     through its memory window;
+ *   - mmap the peer's segment (NTB_SEG_MMAP_REMOTE): the outbound memory
+ *     window, mapped write-combining;
+ *   - mmap a DMA staging buffer (NTB_SEG_MMAP_STAGING) and copy from it into
+ *     the peer's segment with the DMA engine (NTB_SEG_IOC_DMA_*);
+ *   - ring the peer's doorbells (NTB_SEG_IOC_RING) and receive its own with
+ *     read() or poll(), together with link events.
+ *
+ * What the segments contain is up to the application.
+ */
+#ifndef _UAPI_LINUX_NTB_SEG_H
+#define _UAPI_LINUX_NTB_SEG_H
+
+#include <linux/ioctl.h>
+#include <linux/types.h>
+
+#define NTB_SEG_ABI_VERSION	1
+
+/* mmap offsets: one region each, mapped from its start */
+#define NTB_SEG_MMAP_LOCAL	0x00000000ULL
+#define NTB_SEG_MMAP_REMOTE	0x40000000ULL
+#define NTB_SEG_MMAP_STAGING	0x80000000ULL
+
+/* ntb_seg_info.flags */
+#define NTB_SEG_LINK_UP		(1U << 0)	/* the NTB link is up */
+#define NTB_SEG_PEER_READY	(1U << 1)	/* the peer's segment is mapped and usable */
+#define NTB_SEG_HAS_DMA		(1U << 2)	/* NTB_SEG_IOC_DMA_* work */
+
+struct ntb_seg_info {
+	__u32 abi_version;	/* NTB_SEG_ABI_VERSION */
+	__u32 flags;		/* NTB_SEG_* */
+	__u64 local_size;	/* bytes at NTB_SEG_MMAP_LOCAL */
+	__u64 remote_size;	/* usable bytes at NTB_SEG_MMAP_REMOTE, 0 if not ready */
+	__u64 staging_size;	/* bytes at NTB_SEG_MMAP_STAGING, 0 without DMA */
+	__u32 db_count;		/* doorbell bits for applications: 0 .. db_count-1 */
+	__u32 link_gen;		/* counts link and peer-ready changes */
+};
+
+/* One DMA copy: staging buffer -> peer segment. */
+struct ntb_seg_dma {
+	__u64 src_off;		/* offset in the staging buffer */
+	__u64 dst_off;		/* offset in the peer's segment */
+	__u64 len;		/* bytes */
+};
+
+#define NTB_SEG_IOC_INFO	_IOR('N', 0x40, struct ntb_seg_info)
+/* Ring the peer's doorbells (bits below db_count). */
+#define NTB_SEG_IOC_RING	_IOW('N', 0x41, __u64)
+/*
+ * Make every earlier store to the peer's segment visible there before any
+ * later one, and before a doorbell rung after it (a non-posted read).
+ */
+#define NTB_SEG_IOC_FLUSH	_IO('N', 0x42)
+/* Queue a DMA copy; it runs in the background. */
+#define NTB_SEG_IOC_DMA_WRITE	_IOW('N', 0x43, struct ntb_seg_dma)
+/* Wait until every DMA copy queued through this file has landed. */
+#define NTB_SEG_IOC_DMA_WAIT	_IO('N', 0x44)
+
+/* read() returns whole events; it blocks unless O_NONBLOCK. */
+#define NTB_SEG_EV_DOORBELL	1	/* value: doorbell bits the peer rang */
+#define NTB_SEG_EV_LINK		2	/* value: ntb_seg_info.flags now */
+
+struct ntb_seg_event {
+	__u32 type;
+	__u32 link_gen;
+	__u64 value;
+};
+
+#endif /* _UAPI_LINUX_NTB_SEG_H */

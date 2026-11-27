@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * ntb_seg: an NTB client that gives user space a segment of shared memory,
+ * doorbells and DMA (see include/uapi/linux/ntb_seg.h).
+ *
+ * Per NTB device:
+ *   - local segment: DMA-coherent memory behind inbound window 0, so the
+ *     peer writes it through its outbound window 0;
+ *   - remote segment: our outbound window 0, i.e. the peer's local segment;
+ *   - the highest doorbell bit is ours (peer-ready handshake), the others
+ *     belong to the application;
+ *   - three peer scratchpads carry the segment size: when the link comes up
+ *     each side writes its size into the peer's scratchpads and rings the
+ *     control doorbell; the other side then knows how much it may use.
+ *
+ * Works with any NTB hardware driver that has at least one memory window,
+ * three scratchpads and two doorbell bits. DMA needs a dmaengine channel of
+ * the NTB device itself (ntb_hw_qntb provides one).
+ */
+#include <linux/dma-mapping.h>
+#include <linux/dmaengine.h>
+#include <linux/fs.h>
+#include <linux/miscdevice.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/ntb.h>
+#include <linux/pci.h>
+#include <linux/poll.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/workqueue.h>
+
+#include "../include/uapi/linux/ntb_seg.h"
+
+static unsigned long seg_size = SZ_1M;
+module_param(seg_size, ulong, 0444);
+MODULE_PARM_DESC(seg_size, "local segment size (bytes, at most the window size)");
+
+static unsigned long staging_size = SZ_1M;
+module_param(staging_size, ulong, 0444);
+MODULE_PARM_DESC(staging_size, "DMA staging buffer size (bytes, 0: no DMA)");
+
+#define SEG_MAGIC	0x53454731	/* "SEG1" */
+#define SPAD_MAGIC	0
+#define SPAD_SIZE_LO	1
+#define SPAD_SIZE_HI	2
+#define SEG_WIDX	0
+#define SEG_PIDX	0
+
+struct seg_dev {
+	struct ntb_dev *ntb;
+	struct device *dev;		/* the NTB's PCI device */
+	struct miscdevice misc;
+	char name[24];
+	struct kref ref;
+	struct mutex lock;		/* state below, file list */
+	bool dead;
+	struct list_head files;
+
+	void *local;
+	dma_addr_t local_dma;
+	size_t local_size;
+	phys_addr_t out_phys;
+	resource_size_t out_size;
+
+	u64 db_user;			/* doorbell bits for the application */
+	u64 db_ctl;			/* our control bit */
+
+	/* link state, under evlock */
+	spinlock_t evlock;
+	bool link_up, peer_ready;
+	u64 remote_size;
+	u32 link_gen;
+	u64 pend_db;
+	bool pend_link;
+	wait_queue_head_t wq;
+	struct work_struct link_work;
+
+	struct dma_chan *chan;
+	void *staging;
+	dma_addr_t staging_dma;
+	size_t staging_size;
+	dma_addr_t out_dma;
+};
+
+struct seg_file {
+	struct seg_dev *sd;
+	struct file *filp;
+	struct list_head node;
+	atomic_t dma_inflight;
+	int dma_err;
+	wait_queue_head_t dma_wq;
+};
+
+static int seg_index;
+
+static void seg_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct seg_dev, ref));
+}
+
+static u32 seg_flags_locked(struct seg_dev *sd)
+{
+	return (sd->link_up ? NTB_SEG_LINK_UP : 0) |
+	       (sd->peer_ready ? NTB_SEG_PEER_READY : 0) |
+	       (sd->chan ? NTB_SEG_HAS_DMA : 0);
+}
+
+/* Under evlock: a change user space should hear about. */
+static void seg_link_changed(struct seg_dev *sd)
+{
+	sd->link_gen++;
+	sd->pend_link = true;
+	wake_up_interruptible(&sd->wq);
+}
+
+/* Read what the peer told us about its segment. */
+static void seg_check_peer(struct seg_dev *sd)
+{
+	struct ntb_dev *ntb = sd->ntb;
+	u64 size = 0;
+	bool ready;
+
+	if (ntb_spad_read(ntb, SPAD_MAGIC) == SEG_MAGIC)
+		size = ntb_spad_read(ntb, SPAD_SIZE_LO) |
+		       (u64)ntb_spad_read(ntb, SPAD_SIZE_HI) << 32;
+	size = min_t(u64, size, sd->out_size);
+
+	spin_lock_irq(&sd->evlock);
+	ready = sd->link_up && size;
+	if (ready != sd->peer_ready || (ready && size != sd->remote_size)) {
+		sd->peer_ready = ready;
+		sd->remote_size = ready ? size : 0;
+		seg_link_changed(sd);
+	}
+	spin_unlock_irq(&sd->evlock);
+}
+
+/*
+ * The local segment and the inbound translation, set up at the first link
+ * up: ntb_mw_get_align() is only valid then. Kept until the module goes.
+ */
+static int seg_setup_local(struct seg_dev *sd)
+{
+	resource_size_t addr_align, size_align, size_max;
+	struct ntb_dev *ntb = sd->ntb;
+	size_t size;
+	dma_addr_t dma;
+	void *p;
+	int ret;
+
+	ret = ntb_mw_get_align(ntb, SEG_PIDX, SEG_WIDX, &addr_align, &size_align,
+			       &size_max);
+	if (ret)
+		return ret;
+	size = min_t(u64, seg_size, size_max);
+	if (size_align > 1)
+		size = rounddown(size, size_align);
+	size = rounddown(size, PAGE_SIZE);
+	if (!size)
+		return -EINVAL;
+	p = dma_alloc_coherent(sd->dev, size, &dma, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	if ((addr_align > 1 && (dma & (addr_align - 1))) ||
+	    ntb_mw_set_trans(ntb, SEG_PIDX, SEG_WIDX, dma, size)) {
+		dma_free_coherent(sd->dev, size, p, dma);
+		return -EINVAL;
+	}
+	mutex_lock(&sd->lock);
+	sd->local = p;
+	sd->local_dma = dma;
+	sd->local_size = size;
+	mutex_unlock(&sd->lock);
+	dev_info(&ntb->dev, "%s: %zu byte segment\n", sd->name, size);
+	return 0;
+}
+
+static void seg_link_work(struct work_struct *work)
+{
+	struct seg_dev *sd = container_of(work, struct seg_dev, link_work);
+	struct ntb_dev *ntb = sd->ntb;
+	bool up = ntb_link_is_up(ntb, NULL, NULL) == 1;
+	bool changed;
+
+	if (up && !sd->local && seg_setup_local(sd)) {
+		dev_warn(&ntb->dev, "%s: cannot set up the segment\n", sd->name);
+		return;
+	}
+
+	spin_lock_irq(&sd->evlock);
+	changed = up != sd->link_up;
+	sd->link_up = up;
+	if (!up && sd->peer_ready) {
+		sd->peer_ready = false;
+		sd->remote_size = 0;
+	}
+	if (changed)
+		seg_link_changed(sd);
+	spin_unlock_irq(&sd->evlock);
+
+	if (up && changed) {
+		/* tell the peer about our segment, then wake it */
+		ntb_peer_spad_write(ntb, SEG_PIDX, SPAD_SIZE_LO,
+				    lower_32_bits(sd->local_size));
+		ntb_peer_spad_write(ntb, SEG_PIDX, SPAD_SIZE_HI,
+				    upper_32_bits(sd->local_size));
+		ntb_peer_spad_write(ntb, SEG_PIDX, SPAD_MAGIC, SEG_MAGIC);
+		ntb_peer_db_set(ntb, sd->db_ctl);
+	} else if (!up) {
+		ntb_spad_write(ntb, SPAD_MAGIC, 0);	/* stale until rewritten */
+	}
+	seg_check_peer(sd);
+}
+
+static void seg_ctx_link_event(void *ctx)
+{
+	struct seg_dev *sd = ctx;
+
+	schedule_work(&sd->link_work);
+}
+
+/* May run in interrupt context. */
+static void seg_ctx_db_event(void *ctx, int vec)
+{
+	struct seg_dev *sd = ctx;
+	struct ntb_dev *ntb = sd->ntb;
+	u64 bits = ntb_db_read(ntb) & ntb_db_vector_mask(ntb, vec);
+	unsigned long flags;
+
+	if (!bits)
+		return;
+	ntb_db_clear(ntb, bits);
+	if (bits & sd->db_ctl)
+		schedule_work(&sd->link_work);
+	bits &= sd->db_user;
+	if (bits) {
+		spin_lock_irqsave(&sd->evlock, flags);
+		sd->pend_db |= bits;
+		spin_unlock_irqrestore(&sd->evlock, flags);
+		wake_up_interruptible(&sd->wq);
+	}
+}
+
+static const struct ntb_ctx_ops seg_ctx_ops = {
+	.link_event = seg_ctx_link_event,
+	.db_event = seg_ctx_db_event,
+};
+
+/* ---- file operations ---------------------------------------------------- */
+
+static int seg_open(struct inode *inode, struct file *filp)
+{
+	struct seg_dev *sd = container_of(filp->private_data, struct seg_dev, misc);
+	struct seg_file *f;
+
+	f = kzalloc(sizeof(*f), GFP_KERNEL);
+	if (!f)
+		return -ENOMEM;
+	mutex_lock(&sd->lock);
+	if (sd->dead) {
+		mutex_unlock(&sd->lock);
+		kfree(f);
+		return -ENODEV;
+	}
+	kref_get(&sd->ref);
+	f->sd = sd;
+	f->filp = filp;
+	atomic_set(&f->dma_inflight, 0);
+	init_waitqueue_head(&f->dma_wq);
+	list_add(&f->node, &sd->files);
+	mutex_unlock(&sd->lock);
+	filp->private_data = f;
+	return 0;
+}
+
+static int seg_release(struct inode *inode, struct file *filp)
+{
+	struct seg_file *f = filp->private_data;
+	struct seg_dev *sd = f->sd;
+
+	/* DMA callbacks point at f */
+	wait_event(f->dma_wq, !atomic_read(&f->dma_inflight));
+	mutex_lock(&sd->lock);
+	list_del(&f->node);
+	mutex_unlock(&sd->lock);
+	kfree(f);
+	kref_put(&sd->ref, seg_free);
+	return 0;
+}
+
+static ssize_t seg_read(struct file *filp, char __user *buf, size_t len,
+			loff_t *ppos)
+{
+	struct seg_file *f = filp->private_data;
+	struct seg_dev *sd = f->sd;
+	struct ntb_seg_event ev = {};
+	int ret;
+
+	if (len < sizeof(ev))
+		return -EINVAL;
+	for (;;) {
+		spin_lock_irq(&sd->evlock);
+		if (sd->pend_link) {
+			sd->pend_link = false;
+			ev.type = NTB_SEG_EV_LINK;
+			ev.value = seg_flags_locked(sd);
+		} else if (sd->pend_db) {
+			ev.type = NTB_SEG_EV_DOORBELL;
+			ev.value = sd->pend_db;
+			sd->pend_db = 0;
+		}
+		ev.link_gen = sd->link_gen;
+		spin_unlock_irq(&sd->evlock);
+		if (ev.type)
+			break;
+		if (READ_ONCE(sd->dead))
+			return 0;
+		if (filp->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		ret = wait_event_interruptible(sd->wq, READ_ONCE(sd->pend_link) ||
+					       READ_ONCE(sd->pend_db) ||
+					       READ_ONCE(sd->dead));
+		if (ret)
+			return ret;
+	}
+	if (copy_to_user(buf, &ev, sizeof(ev)))
+		return -EFAULT;
+	return sizeof(ev);
+}
+
+static __poll_t seg_poll(struct file *filp, poll_table *wait)
+{
+	struct seg_file *f = filp->private_data;
+	struct seg_dev *sd = f->sd;
+
+	poll_wait(filp, &sd->wq, wait);
+	if (READ_ONCE(sd->pend_link) || READ_ONCE(sd->pend_db))
+		return EPOLLIN | EPOLLRDNORM;
+	return READ_ONCE(sd->dead) ? EPOLLHUP : 0;
+}
+
+static void seg_dma_done(void *arg, const struct dmaengine_result *res)
+{
+	struct seg_file *f = arg;
+
+	if (res && res->result != DMA_TRANS_NOERROR)
+		WRITE_ONCE(f->dma_err, -EIO);
+	if (atomic_dec_and_test(&f->dma_inflight))
+		wake_up(&f->dma_wq);
+}
+
+static long seg_dma_write(struct seg_file *f, struct ntb_seg_dma __user *uarg)
+{
+	struct seg_dev *sd = f->sd;
+	struct dma_async_tx_descriptor *tx;
+	struct ntb_seg_dma d;
+	u64 remote;
+	long ret = 0;
+
+	if (copy_from_user(&d, uarg, sizeof(d)))
+		return -EFAULT;
+	mutex_lock(&sd->lock);
+	spin_lock_irq(&sd->evlock);
+	remote = sd->peer_ready ? sd->remote_size : 0;
+	spin_unlock_irq(&sd->evlock);
+	if (sd->dead || !sd->chan) {
+		ret = sd->dead ? -ENODEV : -EOPNOTSUPP;
+	} else if (!remote) {
+		ret = -ENOTCONN;
+	} else if (!d.len || d.len > sd->staging_size ||
+		   d.src_off > sd->staging_size - d.len ||
+		   d.len > remote || d.dst_off > remote - d.len) {
+		ret = -EINVAL;
+	}
+	if (ret)
+		goto out;
+	tx = dmaengine_prep_dma_memcpy(sd->chan, sd->out_dma + d.dst_off,
+				       sd->staging_dma + d.src_off, d.len,
+				       DMA_PREP_INTERRUPT);
+	if (!tx) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	tx->callback_result = seg_dma_done;
+	tx->callback_param = f;
+	atomic_inc(&f->dma_inflight);
+	if (dma_submit_error(dmaengine_submit(tx))) {
+		atomic_dec(&f->dma_inflight);
+		ret = -EIO;
+		goto out;
+	}
+	dma_async_issue_pending(sd->chan);
+out:
+	mutex_unlock(&sd->lock);
+	return ret;
+}
+
+static long seg_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	struct seg_file *f = filp->private_data;
+	struct seg_dev *sd = f->sd;
+	struct ntb_seg_info info = {};
+	u64 bits;
+	long ret;
+
+	if (READ_ONCE(sd->dead))
+		return -ENODEV;
+	switch (cmd) {
+	case NTB_SEG_IOC_INFO:
+		info.abi_version = NTB_SEG_ABI_VERSION;
+		info.local_size = sd->local_size;
+		info.staging_size = sd->chan ? sd->staging_size : 0;
+		info.db_count = hweight64(sd->db_user);
+		spin_lock_irq(&sd->evlock);
+		info.flags = seg_flags_locked(sd);
+		info.remote_size = sd->peer_ready ? sd->remote_size : 0;
+		info.link_gen = sd->link_gen;
+		spin_unlock_irq(&sd->evlock);
+		return copy_to_user((void __user *)arg, &info, sizeof(info)) ?
+		       -EFAULT : 0;
+	case NTB_SEG_IOC_RING:
+		if (get_user(bits, (u64 __user *)arg))
+			return -EFAULT;
+		if (bits & ~sd->db_user)
+			return -EINVAL;
+		wmb();		/* write-combined stores before the doorbell */
+		return ntb_peer_db_set(sd->ntb, bits);
+	case NTB_SEG_IOC_FLUSH:
+		wmb();		/* write-combined stores leave the CPU first */
+		/* a non-posted read over the link: earlier writes go first */
+		ntb_peer_spad_read(sd->ntb, SEG_PIDX, SPAD_MAGIC);
+		return 0;
+	case NTB_SEG_IOC_DMA_WRITE:
+		return seg_dma_write(f, (struct ntb_seg_dma __user *)arg);
+	case NTB_SEG_IOC_DMA_WAIT:
+		ret = wait_event_interruptible(f->dma_wq,
+					       !atomic_read(&f->dma_inflight));
+		if (ret)
+			return ret;
+		ret = READ_ONCE(f->dma_err);
+		WRITE_ONCE(f->dma_err, 0);
+		return ret;
+	default:
+		return -ENOTTY;
+	}
+}
+
+static int seg_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct seg_file *f = filp->private_data;
+	struct seg_dev *sd = f->sd;
+	u64 off = (u64)vma->vm_pgoff << PAGE_SHIFT;
+	u64 len = vma->vm_end - vma->vm_start;
+	int ret = -EINVAL;
+
+	mutex_lock(&sd->lock);
+	if (sd->dead) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (off == NTB_SEG_MMAP_LOCAL && sd->local && len <= sd->local_size) {
+		vma->vm_pgoff = 0;
+		ret = dma_mmap_coherent(sd->dev, vma, sd->local, sd->local_dma,
+					sd->local_size);
+	} else if (off == NTB_SEG_MMAP_REMOTE && len <= sd->out_size) {
+		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+		vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
+		ret = io_remap_pfn_range(vma, vma->vm_start,
+					 sd->out_phys >> PAGE_SHIFT, len,
+					 vma->vm_page_prot);
+	} else if (off == NTB_SEG_MMAP_STAGING && sd->chan &&
+		   len <= sd->staging_size) {
+		vma->vm_pgoff = 0;
+		ret = dma_mmap_coherent(sd->chan->device->dev, vma, sd->staging,
+					sd->staging_dma, sd->staging_size);
+	}
+out:
+	mutex_unlock(&sd->lock);
+	return ret;
+}
+
+static const struct file_operations seg_fops = {
+	.owner = THIS_MODULE,
+	.open = seg_open,
+	.release = seg_release,
+	.read = seg_read,
+	.poll = seg_poll,
+	.unlocked_ioctl = seg_ioctl,
+	.mmap = seg_mmap,
+};
+
+/* ---- NTB client --------------------------------------------------------- */
+
+static bool seg_dma_filter(struct dma_chan *chan, void *dev)
+{
+	return chan->device->dev == dev;
+}
+
+static void seg_setup_dma(struct seg_dev *sd)
+{
+	dma_cap_mask_t mask;
+	struct device *ddev;
+
+	if (!staging_size)
+		return;
+	dma_cap_zero(mask);
+	dma_cap_set(DMA_MEMCPY, mask);
+	/* only the NTB's own engine can write its memory window */
+	sd->chan = dma_request_channel(mask, seg_dma_filter, sd->dev);
+	if (!sd->chan)
+		return;
+	ddev = sd->chan->device->dev;
+	sd->staging_size = PAGE_ALIGN(staging_size);
+	sd->staging = dma_alloc_coherent(ddev, sd->staging_size,
+					 &sd->staging_dma, GFP_KERNEL);
+	sd->out_dma = dma_map_resource(ddev, sd->out_phys, sd->out_size,
+				       DMA_FROM_DEVICE, 0);
+	if (!sd->staging || dma_mapping_error(ddev, sd->out_dma)) {
+		if (sd->staging)
+			dma_free_coherent(ddev, sd->staging_size, sd->staging,
+					  sd->staging_dma);
+		else
+			dma_unmap_resource(ddev, sd->out_dma, sd->out_size,
+					   DMA_FROM_DEVICE, 0);
+		sd->staging = NULL;
+		dma_release_channel(sd->chan);
+		sd->chan = NULL;
+	}
+}
+
+static void seg_teardown_dma(struct seg_dev *sd)
+{
+	struct device *ddev;
+
+	if (!sd->chan)
+		return;
+	ddev = sd->chan->device->dev;
+	dmaengine_terminate_sync(sd->chan);
+	dma_unmap_resource(ddev, sd->out_dma, sd->out_size, DMA_FROM_DEVICE, 0);
+	dma_free_coherent(ddev, sd->staging_size, sd->staging, sd->staging_dma);
+	dma_release_channel(sd->chan);
+	sd->chan = NULL;
+}
+
+static int seg_probe(struct ntb_client *client, struct ntb_dev *ntb)
+{
+	struct seg_dev *sd;
+	u64 db_valid;
+	int ret;
+
+	db_valid = ntb_db_valid_mask(ntb);
+	if (ntb_mw_count(ntb, SEG_PIDX) < 1 || ntb_spad_count(ntb) < 3 ||
+	    hweight64(db_valid) < 2 || ntb_peer_port_count(ntb) != 1) {
+		dev_info(&ntb->dev, "ntb_seg: needs 1 peer, 1 window, 3 spads, 2 doorbells\n");
+		return -ENODEV;
+	}
+	sd = kzalloc(sizeof(*sd), GFP_KERNEL);
+	if (!sd)
+		return -ENOMEM;
+	sd->ntb = ntb;
+	sd->dev = &ntb->pdev->dev;
+	kref_init(&sd->ref);
+	mutex_init(&sd->lock);
+	INIT_LIST_HEAD(&sd->files);
+	spin_lock_init(&sd->evlock);
+	init_waitqueue_head(&sd->wq);
+	INIT_WORK(&sd->link_work, seg_link_work);
+	sd->db_ctl = BIT_ULL(__fls(db_valid));
+	sd->db_user = db_valid & ~sd->db_ctl;
+
+	ret = ntb_peer_mw_get_addr(ntb, SEG_WIDX, &sd->out_phys, &sd->out_size);
+	if (ret)
+		goto err_free;
+	seg_setup_dma(sd);
+
+	ret = ntb_set_ctx(ntb, sd, &seg_ctx_ops);
+	if (ret)
+		goto err_dma;
+	snprintf(sd->name, sizeof(sd->name), "ntb_seg%d", seg_index++);
+	sd->misc.minor = MISC_DYNAMIC_MINOR;
+	sd->misc.name = sd->name;
+	sd->misc.fops = &seg_fops;
+	sd->misc.parent = &ntb->dev;
+	ret = misc_register(&sd->misc);
+	if (ret)
+		goto err_ctx;
+
+	ntb_db_clear(ntb, db_valid);
+	ntb_db_clear_mask(ntb, db_valid);
+	ntb_link_enable(ntb, NTB_SPEED_AUTO, NTB_WIDTH_AUTO);
+	ntb_link_event(ntb);
+	dev_info(&ntb->dev, "%s: %llu byte window, %u doorbells%s\n",
+		 sd->name, (u64)sd->out_size,
+		 (unsigned int)hweight64(sd->db_user), sd->chan ? ", DMA" : "");
+	return 0;
+
+err_ctx:
+	ntb_clear_ctx(ntb);
+err_dma:
+	seg_teardown_dma(sd);
+err_free:
+	kfree(sd);
+	return ret;
+}
+
+static void seg_remove(struct ntb_client *client, struct ntb_dev *ntb)
+{
+	struct seg_dev *sd = ntb->ctx;
+	struct seg_file *f;
+
+	misc_deregister(&sd->misc);
+	mutex_lock(&sd->lock);
+	sd->dead = true;
+	/* no user mapping may outlive the memory and window behind it */
+	list_for_each_entry(f, &sd->files, node)
+		unmap_mapping_range(f->filp->f_mapping, 0, 0, 1);
+	mutex_unlock(&sd->lock);
+	wake_up_interruptible(&sd->wq);
+
+	ntb_link_disable(ntb);
+	ntb_db_set_mask(ntb, ntb_db_valid_mask(ntb));
+	ntb_clear_ctx(ntb);
+	cancel_work_sync(&sd->link_work);
+	seg_teardown_dma(sd);
+	/* terminated copies may never call back: release their waiters */
+	mutex_lock(&sd->lock);
+	list_for_each_entry(f, &sd->files, node) {
+		if (atomic_xchg(&f->dma_inflight, 0)) {
+			WRITE_ONCE(f->dma_err, -ENODEV);
+			wake_up(&f->dma_wq);
+		}
+	}
+	mutex_unlock(&sd->lock);
+	if (sd->local) {
+		ntb_mw_clear_trans(ntb, SEG_PIDX, SEG_WIDX);
+		dma_free_coherent(sd->dev, sd->local_size, sd->local,
+				  sd->local_dma);
+	}
+	kref_put(&sd->ref, seg_free);
+}
+
+static struct ntb_client seg_client = {
+	.ops = {
+		.probe = seg_probe,
+		.remove = seg_remove,
+	},
+};
+module_ntb_client(seg_client);
+
+MODULE_DESCRIPTION("NTB segments, doorbells and DMA for user space");
+MODULE_LICENSE("GPL");

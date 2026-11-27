@@ -1,0 +1,9 @@
+ntb-lab is distributed under more than one license. Each source file names
+its license in an SPDX-License-Identifier line.
+
+- kmod/ (the ntb_seg kernel module): GPL-2.0-only, see LICENSES/GPL-2.0
+- include/uapi/linux/ntb_seg.h: GPL-2.0-only WITH Linux-syscall-note, so
+  programs may include it under any license
+- everything else (tools, scripts, tests, docs): MIT, see LICENSES/MIT
+
+Copyright (c) 2026 Oguzhan KAYNAK

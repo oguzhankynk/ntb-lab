@@ -1,0 +1,17 @@
+site_name: ntb-lab
+site_description: Two Linux VMs on a virtual NTB, and user-space access to it
+repo_url: https://github.com/oguzhankynk/ntb-lab
+strict: true
+theme:
+  name: material
+  features: [navigation.sections, content.code.copy]
+markdown_extensions:
+  - admonition
+  - tables
+  - toc: { permalink: true }
+  - pymdownx.superfences
+  - pymdownx.highlight
+nav:
+  - Home: index.md
+  - Tutorial: tutorial.md
+  - API reference: api.md
