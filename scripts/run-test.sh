@@ -26,6 +26,8 @@ if [ -n "${PUSHSEG:-}" ]; then
     cmake -S "$PUSHSEG" -B "$ROOT/build/pushseg" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_EXE_LINKER_FLAGS=-static -DPUSHSEG_BUILD_TESTS=OFF > /dev/null
     cmake --build "$ROOT/build/pushseg" --target pushseg_pingpong -j8 > /dev/null 2>&1
-    EXTRA="$EXTRA $ROOT/build/pushseg/examples/pushseg_pingpong"
+    g++ -std=c++17 -O2 -static -pthread -I"$PUSHSEG/include" -o "$ROOT/build/psnotify" \
+        "$ROOT/tools/psnotify.cpp" "$ROOT/build/pushseg/src/libpushseg.a"
+    EXTRA="$EXTRA $ROOT/build/pushseg/examples/pushseg_pingpong $ROOT/build/psnotify"
 fi
 EXTRA_SHARE="$EXTRA" exec "$QEMU_NTB/scripts/run-pair.sh" "$TEST"
