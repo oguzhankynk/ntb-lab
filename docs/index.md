@@ -48,7 +48,8 @@ message path of the device, `NTB_IMPL=ntbd` the vfio-user prototype.
 
 ## Status
 
-`tests/t-seg.sh` passes on all three: the QEMU device with fast windows,
+`tests/t-seg.sh`, `t-pushseg.sh` and `t-gridlane.sh` pass (the last needs the
+QEMU device). `t-seg.sh` runs on all three: the QEMU device with fast windows,
 without them, and `ntbd`. It checks the handshake, CPU and DMA transfers in
 both directions with data verification, doorbells, round-trip latency,
 throughput, and the peer unloading and reloading the module while the other
@@ -71,6 +72,32 @@ PUSHSEG=/path/to/pushseg scripts/run-test.sh tests/t-pushseg.sh
 
 Both VMs run on one laptop, so with fast windows the "link" is shared memory;
 real NTB hardware adds its PCIe latency.
+
+## gridlane over NTB
+
+[gridlane](https://github.com/oguzhankynk/gridlane)'s Gray-Scott demonstrator
+runs across the two VMs. Its data plane between the worker applications
+(halo exchange, snapshots, reductions) uses pushseg's `ntb` backend; the
+control plane and the coordinator use TCP over `ntb_netdev` on a second NTB
+link between the same VMs. `tests/t-gridlane.sh` runs it once with the data
+plane on NTB and once with it on TCP, and the host checks both against the
+Python reference:
+
+```sh
+LINKS=2 GRIDLANE=/path/to/gridlane PUSHSEG=/path/to/pushseg \
+    scripts/run-test.sh tests/t-gridlane.sh
+```
+
+128 × 128 cells, 400 steps, 2 applications × 4 workers (6 simulation, 2
+analysis), one laptop:
+
+| Setup | Data plane on NTB (`ntb`) | Data plane on TCP (`ntb_netdev`) |
+|---|---|---|
+| QEMU device, fast windows | 83 ms (halo exchange 26 ms) | 1315 ms (1111 ms) |
+| QEMU device, message path | 1115 ms (924 ms) | 11310 ms (10382 ms) |
+
+Both columns use the same virtual NTB; the TCP column goes through
+`ntb_transport` without DMA. Every run agrees with the reference.
 
 ## License
 

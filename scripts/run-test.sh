@@ -30,4 +30,26 @@ if [ -n "${PUSHSEG:-}" ]; then
         "$ROOT/tools/psnotify.cpp" "$ROOT/build/pushseg/src/libpushseg.a"
     EXTRA="$EXTRA $ROOT/build/pushseg/examples/pushseg_pingpong $ROOT/build/psnotify"
 fi
-EXTRA_SHARE="$EXTRA" exec "$QEMU_NTB/scripts/run-pair.sh" "$TEST"
+# GRIDLANE: a gridlane checkout; its Gray-Scott apps are built statically
+# against the PUSHSEG checkout (which needs the ntb backend)
+if [ -n "${GRIDLANE:-}" ]; then
+    cmake -S "$GRIDLANE" -B "$ROOT/build/gridlane" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_EXE_LINKER_FLAGS=-static \
+        -DFETCHCONTENT_SOURCE_DIR_PUSHSEG="${PUSHSEG:?GRIDLANE needs PUSHSEG}" > /dev/null
+    cmake --build "$ROOT/build/gridlane" --target gridlane_worker gridlane_coordinator \
+        -j8 > /dev/null 2>&1
+    EXTRA="$EXTRA $ROOT/build/gridlane/apps/gridlane_worker"
+    EXTRA="$EXTRA $ROOT/build/gridlane/apps/gridlane_coordinator"
+fi
+
+# LINKS=2: a second NTB link between the VMs (for ntb_netdev next to ntb_seg)
+RUNNER="$QEMU_NTB/scripts/run-pair.sh"
+[ "${LINKS:-1}" = 2 ] && RUNNER="$ROOT/scripts/run-pair2.sh"
+rc=0
+EXTRA_SHARE="$EXTRA" QEMU_NTB="$QEMU_NTB" "$RUNNER" "$TEST" || rc=$?
+# a test may come with a host-side check: tests/<name>.host.sh <share dir>
+HOST="${TEST%.sh}.host.sh"
+if [ $rc = 0 ] && [ -x "$HOST" ]; then
+    "$HOST" "$QEMU_NTB/out/share" || rc=1
+fi
+exit $rc

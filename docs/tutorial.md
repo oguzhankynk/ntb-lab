@@ -144,6 +144,9 @@ repeats; `tests/t-seg.sh` does exactly this.
 
 ## 8. Run the tests
 
+`tests/t-gridlane.sh` runs gridlane's Gray-Scott demonstrator across the VMs
+(see the [home page](index.md#gridlane-over-ntb)).
+
 `tests/t-pushseg.sh` runs a ping-pong of [pushseg](https://github.com/oguzhankynk/pushseg)
 over its `ntb` backend; set `PUSHSEG` to a pushseg checkout.
 
