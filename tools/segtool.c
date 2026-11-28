@@ -16,6 +16,7 @@
  *                                            (stops after 2 s)
  *   segtool stream <seconds>                 keep CPU-writing nonzero words
  *   segtool watch <seconds>                  print whether our segment changes
+ *   segtool events <seconds>                 print every event this file gets
  *
  * Exit status 0 on success, 1 on a failed check, 2 on usage or system errors.
  */
@@ -360,6 +361,21 @@ int main(int argc, char **argv)
 		while (now() < end)
 			for (uint64_t i = 0; i < n; i += 8)
 				w[i] = v++;
+		return 0;
+	}
+	if (!strcmp(cmd, "events")) {
+		double end = now() + (a1 ? a1 : 1);
+		struct ntb_seg_event ev;
+		int left;
+
+		while ((left = (end - now()) * 1000) > 0) {
+			if (!next_event(&ev, left))
+				continue;
+			printf("%s 0x%llx gen %u\n",
+			       ev.type == NTB_SEG_EV_DOORBELL ? "doorbell" : "link",
+			       (unsigned long long)ev.value, ev.link_gen);
+			fflush(stdout);
+		}
 		return 0;
 	}
 	if (!strcmp(cmd, "watch")) {

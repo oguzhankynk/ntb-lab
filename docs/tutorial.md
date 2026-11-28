@@ -149,6 +149,8 @@ repeats; `tests/t-seg.sh` does exactly this.
 
 `tests/t-pushseg.sh` runs a ping-pong of [pushseg](https://github.com/oguzhankynk/pushseg)
 over its `ntb` backend; set `PUSHSEG` to a pushseg checkout.
+`tests/t-psmulti.sh` runs three pushseg processes per VM over the same
+link.
 
 
 ```sh

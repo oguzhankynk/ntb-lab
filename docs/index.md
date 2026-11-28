@@ -48,7 +48,7 @@ message path of the device, `NTB_IMPL=ntbd` the vfio-user prototype.
 
 ## Status
 
-`tests/t-seg.sh`, `t-pushseg.sh` and `t-gridlane.sh` pass (the last needs the
+`tests/t-seg.sh`, `t-pushseg.sh`, `t-psmulti.sh` and `t-gridlane.sh` pass (the last needs the
 QEMU device). `t-seg.sh` runs on all three: the QEMU device with fast windows,
 without them, and `ntbd`. It checks the handshake, CPU and DMA transfers in
 both directions with data verification, doorbells, round-trip latency,
@@ -72,6 +72,15 @@ PUSHSEG=/path/to/pushseg scripts/run-test.sh tests/t-pushseg.sh
 
 Both VMs run on one laptop, so with fast windows the "link" is shared memory;
 real NTB hardware adds its PCIe latency.
+
+Several processes per node can share the link: set `processes` in
+`[backend.ntb]` (the same on both nodes) and each process takes a partition
+of the node's segment. `tests/t-psmulti.sh` runs three processes in each VM;
+every one sends 2000 notifications with data to each of the three on the
+other side at once and checks what it receives, then all six start again,
+and once more with `segtool events` reading the device as a seventh reader
+(`ntb_seg` gives every open file every event). It passes on the QEMU device
+with and without fast windows and on `ntbd`.
 
 ## gridlane over NTB
 

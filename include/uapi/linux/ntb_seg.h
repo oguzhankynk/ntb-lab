@@ -14,6 +14,11 @@
  *   - ring the peer's doorbells (NTB_SEG_IOC_RING) and receive its own with
  *     read() or poll(), together with link events.
  *
+ * Several processes may open the device. Each open file gets every event
+ * (NTB_SEG_SHARED_EVENTS); events that arrive while no file is open, and
+ * those the last file to close left unread, go to the next one. The segments and the staging buffer are shared: dividing
+ * them is up to the processes. DMA_WAIT waits for this file's copies only.
+ *
  * What the segments contain is up to the application.
  */
 #ifndef _UAPI_LINUX_NTB_SEG_H
@@ -39,6 +44,7 @@
 #define NTB_SEG_LINK_UP		(1U << 0)	/* the NTB link is up */
 #define NTB_SEG_PEER_READY	(1U << 1)	/* the peer's segment is mapped and usable */
 #define NTB_SEG_HAS_DMA		(1U << 2)	/* NTB_SEG_IOC_DMA_* work */
+#define NTB_SEG_SHARED_EVENTS	(1U << 3)	/* every open file gets every event */
 
 struct ntb_seg_info {
 	__u32 abi_version;	/* NTB_SEG_ABI_VERSION */
@@ -70,7 +76,7 @@ struct ntb_seg_dma {
 /* Wait until every DMA copy queued through this file has landed. */
 #define NTB_SEG_IOC_DMA_WAIT	_IO('N', 0x44)
 
-/* read() returns whole events; it blocks unless O_NONBLOCK. */
+/* read() returns whole events of this file; it blocks unless O_NONBLOCK. */
 #define NTB_SEG_EV_DOORBELL	1	/* value: doorbell bits the peer rang */
 #define NTB_SEG_EV_LINK		2	/* value: ntb_seg_info.flags now */
 

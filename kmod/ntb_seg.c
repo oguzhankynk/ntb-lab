@@ -18,6 +18,11 @@
  * retry covers lost or merged events. gen changes on every link-up, so
  * stale scratchpads from an earlier session are never acknowledged.
  *
+ * Events: every open file has its own pending doorbells and link change,
+ * so several processes can share the device and each sees every event.
+ * Events that arrive while no file is open, and those the last file to
+ * close left unread, wait for the next one.
+ *
  * Lifetime: memory and the DMA staging buffer stay until the last file is
  * closed (a mapping holds its file). remove() makes the device dead under
  * rm_sem, after which no ioctl or fault touches the hardware, and zaps the
@@ -67,8 +72,8 @@ struct seg_dev {
 	struct kref ref;
 	struct rw_semaphore rm_sem;	/* write: remove(); read: hw access */
 	bool dead;			/* under rm_sem */
-	struct mutex lock;		/* local segment setup, file list */
-	struct list_head files;
+	struct mutex lock;		/* local segment setup */
+	struct list_head files;		/* under lock and evlock */
 
 	void *local;
 	dma_addr_t local_dma;
@@ -87,7 +92,7 @@ struct seg_dev {
 	bool link_up, peer_ready;
 	u64 remote_size;
 	u32 link_gen;
-	u64 pend_db;
+	u64 pend_db;			/* while no file is open */
 	bool pend_link;
 	wait_queue_head_t wq;
 	struct delayed_work link_work;
@@ -103,6 +108,8 @@ struct seg_file {
 	struct seg_dev *sd;
 	struct file *filp;
 	struct list_head node;
+	u64 pend_db;			/* under sd->evlock */
+	bool pend_link;
 	atomic_t dma_inflight;
 	int dma_err;
 	wait_queue_head_t dma_wq;
@@ -129,14 +136,30 @@ static u32 seg_flags_locked(struct seg_dev *sd)
 {
 	return (sd->link_up ? NTB_SEG_LINK_UP : 0) |
 	       (sd->peer_ready ? NTB_SEG_PEER_READY : 0) |
-	       (sd->chan ? NTB_SEG_HAS_DMA : 0);
+	       (sd->chan ? NTB_SEG_HAS_DMA : 0) | NTB_SEG_SHARED_EVENTS;
+}
+
+/* Under evlock: events for every open file, or for the next one. */
+static void seg_post_locked(struct seg_dev *sd, u64 db, bool link)
+{
+	struct seg_file *f;
+
+	if (list_empty(&sd->files)) {
+		sd->pend_db |= db;
+		sd->pend_link |= link;
+		return;
+	}
+	list_for_each_entry(f, &sd->files, node) {
+		f->pend_db |= db;
+		f->pend_link |= link;
+	}
 }
 
 /* Under evlock: a change user space should hear about. */
 static void seg_link_changed(struct seg_dev *sd)
 {
 	sd->link_gen++;
-	sd->pend_link = true;
+	seg_post_locked(sd, 0, true);
 	wake_up_interruptible(&sd->wq);
 }
 
@@ -286,7 +309,7 @@ static void seg_ctx_db_event(void *ctx, int vec)
 	bits &= sd->db_user;
 	if (bits) {
 		spin_lock_irqsave(&sd->evlock, flags);
-		sd->pend_db |= bits;
+		seg_post_locked(sd, bits, false);
 		spin_unlock_irqrestore(&sd->evlock, flags);
 		wake_up_interruptible(&sd->wq);
 	}
@@ -319,7 +342,15 @@ static int seg_open(struct inode *inode, struct file *filp)
 	atomic_set(&f->dma_inflight, 0);
 	init_waitqueue_head(&f->dma_wq);
 	mutex_lock(&sd->lock);
+	spin_lock_irq(&sd->evlock);
+	if (list_empty(&sd->files)) {	/* what came while nobody listened */
+		f->pend_db = sd->pend_db;
+		f->pend_link = sd->pend_link;
+		sd->pend_db = 0;
+		sd->pend_link = false;
+	}
 	list_add(&f->node, &sd->files);
+	spin_unlock_irq(&sd->evlock);
 	mutex_unlock(&sd->lock);
 	up_read(&sd->rm_sem);
 	filp->private_data = f;
@@ -334,7 +365,13 @@ static int seg_release(struct inode *inode, struct file *filp)
 	/* DMA callbacks point at f */
 	wait_event(f->dma_wq, !atomic_read(&f->dma_inflight));
 	mutex_lock(&sd->lock);
+	spin_lock_irq(&sd->evlock);
 	list_del(&f->node);
+	if (list_empty(&sd->files)) {	/* unread: keep for the next opener */
+		sd->pend_db |= f->pend_db;
+		sd->pend_link |= f->pend_link;
+	}
+	spin_unlock_irq(&sd->evlock);
 	mutex_unlock(&sd->lock);
 	kfree(f);
 	kref_put(&sd->ref, seg_free);
@@ -353,14 +390,14 @@ static ssize_t seg_read(struct file *filp, char __user *buf, size_t len,
 		return -EINVAL;
 	for (;;) {
 		spin_lock_irq(&sd->evlock);
-		if (sd->pend_link) {
-			sd->pend_link = false;
+		if (f->pend_link) {
+			f->pend_link = false;
 			ev.type = NTB_SEG_EV_LINK;
 			ev.value = seg_flags_locked(sd);
-		} else if (sd->pend_db) {
+		} else if (f->pend_db) {
 			ev.type = NTB_SEG_EV_DOORBELL;
-			ev.value = sd->pend_db;
-			sd->pend_db = 0;
+			ev.value = f->pend_db;
+			f->pend_db = 0;
 		}
 		ev.link_gen = sd->link_gen;
 		spin_unlock_irq(&sd->evlock);
@@ -370,8 +407,8 @@ static ssize_t seg_read(struct file *filp, char __user *buf, size_t len,
 			return 0;
 		if (filp->f_flags & O_NONBLOCK)
 			return -EAGAIN;
-		ret = wait_event_interruptible(sd->wq, READ_ONCE(sd->pend_link) ||
-					       READ_ONCE(sd->pend_db) ||
+		ret = wait_event_interruptible(sd->wq, READ_ONCE(f->pend_link) ||
+					       READ_ONCE(f->pend_db) ||
 					       READ_ONCE(sd->dead));
 		if (ret)
 			return ret;
@@ -387,7 +424,7 @@ static __poll_t seg_poll(struct file *filp, poll_table *wait)
 	struct seg_dev *sd = f->sd;
 
 	poll_wait(filp, &sd->wq, wait);
-	if (READ_ONCE(sd->pend_link) || READ_ONCE(sd->pend_db))
+	if (READ_ONCE(f->pend_link) || READ_ONCE(f->pend_db))
 		return EPOLLIN | EPOLLRDNORM;
 	return READ_ONCE(sd->dead) ? EPOLLHUP : 0;
 }

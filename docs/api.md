@@ -65,8 +65,15 @@ file is non-blocking; `poll()` reports `POLLIN` when an event is waiting and
 | `NTB_SEG_EV_LINK` | `ntb_seg_info.flags` after a link or readiness change |
 
 Doorbells from several rings are merged into one event, like hardware
-doorbells: a bit says "at least once since you last looked". All open files
-of a device share one event stream; give it to one reader.
+doorbells: a bit says "at least once since you last looked".
+
+Every open file of a device gets every event, so several processes can
+share it (`NTB_SEG_SHARED_EVENTS` in `flags` says so). Events that arrive
+while no file is open, and those the last file to close left unread, wait
+for the next one to open; so one tool after another (`segtool ring`, then
+`segtool wait-db`) loses nothing. The segments and the
+staging buffer are shared: the processes divide them among themselves, as
+pushseg's `ntb` backend does with its `processes` option.
 
 ## Ordering
 
