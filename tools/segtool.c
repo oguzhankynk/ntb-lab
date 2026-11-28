@@ -266,13 +266,14 @@ int main(int argc, char **argv)
 	if (!strcmp(cmd, "info")) {
 		get_info();
 		printf("link %s, peer %s, local %llu, remote %llu, staging %llu, "
-		       "doorbells %u, gen %u\n",
+		       "doorbells %u, gen %u%s\n",
 		       info.flags & NTB_SEG_LINK_UP ? "up" : "down",
 		       info.flags & NTB_SEG_PEER_READY ? "ready" : "not ready",
 		       (unsigned long long)info.local_size,
 		       (unsigned long long)info.remote_size,
 		       (unsigned long long)info.staging_size, info.db_count,
-		       info.link_gen);
+		       info.link_gen,
+		       info.flags & NTB_SEG_SHARED_LOCAL ? ", shared local" : "");
 		return 0;
 	}
 	if (!strcmp(cmd, "wait-ready")) {

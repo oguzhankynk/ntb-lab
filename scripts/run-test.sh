@@ -1,5 +1,6 @@
 #!/bin/bash
-# Runs a test from tests/ in two VMs, through the qemu-ntb harness.
+# Runs a test from tests/ in two VMs (or, with MESH=<n>, n VMs with an NTB
+# link between every two), through the qemu-ntb harness.
 # Usage: scripts/run-test.sh tests/t-seg.sh
 #        PUSHSEG=../projects/pushseg scripts/run-test.sh tests/t-pushseg.sh
 # QEMU_NTB: the qemu-ntb checkout (default: ../qemu-ntb). NTB_IMPL and
@@ -13,7 +14,7 @@ export NTB_IMPL="${NTB_IMPL:-qemu}"
 make -s -C "$ROOT/kmod" QEMU_NTB="$QEMU_NTB" > /dev/null
 make -s -C "$ROOT/tools"
 make -s -C "$QEMU_NTB/driver" > /dev/null
-EXTRA="$ROOT/kmod/ntb_seg.ko $ROOT/tools/segtool"
+EXTRA="$ROOT/kmod/ntb_seg.ko $ROOT/tools/segtool $ROOT/tests/mesh-lib.sh"
 
 # lab-mode tells the guests whether the window is mapped RAM or trapped MMIO
 mkdir -p "$ROOT/build"
@@ -46,10 +47,12 @@ if [ -n "${GRIDLANE:-}" ]; then
 fi
 
 # LINKS=2: a second NTB link between the VMs (for ntb_netdev next to ntb_seg)
-RUNNER="$QEMU_NTB/scripts/run-pair.sh"
-[ "${LINKS:-1}" = 2 ] && RUNNER="$ROOT/scripts/run-pair2.sh"
+# MESH=<n>: n VMs, an NTB link between every two (qemu-ntb's run-mesh.sh)
+RUNNER=("$QEMU_NTB/scripts/run-pair.sh")
+[ "${LINKS:-1}" = 2 ] && RUNNER=("$ROOT/scripts/run-pair2.sh")
+[ -n "${MESH:-}" ] && RUNNER=("$QEMU_NTB/scripts/run-mesh.sh" "$MESH")
 rc=0
-EXTRA_SHARE="$EXTRA" QEMU_NTB="$QEMU_NTB" "$RUNNER" "$TEST" || rc=$?
+EXTRA_SHARE="$EXTRA" QEMU_NTB="$QEMU_NTB" "${RUNNER[@]}" "$TEST" || rc=$?
 # a test may come with a host-side check: tests/<name>.host.sh <share dir>
 HOST="${TEST%.sh}.host.sh"
 if [ $rc = 0 ] && [ -x "$HOST" ]; then

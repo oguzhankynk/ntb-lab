@@ -16,8 +16,13 @@
  *
  * Several processes may open the device. Each open file gets every event
  * (NTB_SEG_SHARED_EVENTS); events that arrive while no file is open, and
- * those the last file to close left unread, go to the next one. The segments and the staging buffer are shared: dividing
- * them is up to the processes. DMA_WAIT waits for this file's copies only.
+ * those the last file to close left unread, go to the next one. The
+ * segments and the staging buffer are shared: dividing them is up to the
+ * processes. DMA_WAIT waits for this file's copies only.
+ *
+ * A node with several NTB links (one device per peer) can load the module
+ * with shared_local=1: then every device has the same local segment
+ * (NTB_SEG_SHARED_LOCAL), so all peers write into one memory.
  *
  * What the segments contain is up to the application.
  */
@@ -45,6 +50,7 @@
 #define NTB_SEG_PEER_READY	(1U << 1)	/* the peer's segment is mapped and usable */
 #define NTB_SEG_HAS_DMA		(1U << 2)	/* NTB_SEG_IOC_DMA_* work */
 #define NTB_SEG_SHARED_EVENTS	(1U << 3)	/* every open file gets every event */
+#define NTB_SEG_SHARED_LOCAL	(1U << 4)	/* every ntb_seg device has the same local segment */
 
 struct ntb_seg_info {
 	__u32 abi_version;	/* NTB_SEG_ABI_VERSION */

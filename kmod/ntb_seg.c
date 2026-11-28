@@ -23,6 +23,11 @@
  * Events that arrive while no file is open, and those the last file to
  * close left unread, wait for the next one.
  *
+ * shared_local=1: one local segment for all devices. It is allocated at
+ * the first device's first link up and mapped for each device's DMA; every
+ * peer then writes into the same memory, whichever link it uses. The size
+ * is fixed by the first device (at most 4 MiB: one page allocation).
+ *
  * Lifetime: memory and the DMA staging buffer stay until the last file is
  * closed (a mapping holds its file). remove() makes the device dead under
  * rm_sem, after which no ioctl or fault touches the hardware, and zaps the
@@ -48,6 +53,10 @@
 static unsigned long seg_size = SZ_1M;
 module_param(seg_size, ulong, 0444);
 MODULE_PARM_DESC(seg_size, "local segment size (bytes, at most the window size)");
+
+static bool shared_local;
+module_param(shared_local, bool, 0444);
+MODULE_PARM_DESC(shared_local, "one local segment behind the inbound window of every NTB device (a node with several links)");
 
 static unsigned long staging_size = SZ_1M;
 module_param(staging_size, ulong, 0444);
@@ -76,7 +85,8 @@ struct seg_dev {
 	struct list_head files;		/* under lock and evlock */
 
 	void *local;
-	dma_addr_t local_dma;
+	dma_addr_t local_dma;		/* this device's address of it */
+	struct seg_shared *shared;	/* shared_local: the memory's owner */
 	size_t local_size;
 	phys_addr_t out_phys;
 	resource_size_t out_size;
@@ -117,14 +127,70 @@ struct seg_file {
 
 static atomic_t seg_index = ATOMIC_INIT(0);
 
+/* shared_local: one segment, referenced by every device that maps it */
+struct seg_shared {
+	struct kref ref;
+	struct page *pages;
+	unsigned int order;
+	size_t size;
+};
+static DEFINE_MUTEX(seg_shared_lock);
+static struct seg_shared *seg_shared;	/* under seg_shared_lock */
+
+static void seg_shared_free(struct kref *ref)
+{
+	struct seg_shared *sh = container_of(ref, struct seg_shared, ref);
+
+	mutex_lock(&seg_shared_lock);
+	if (seg_shared == sh)
+		seg_shared = NULL;
+	mutex_unlock(&seg_shared_lock);
+	__free_pages(sh->pages, sh->order);
+	kfree(sh);
+}
+
+/* The shared segment of @size bytes, allocated by the first caller. */
+static struct seg_shared *seg_shared_get(size_t size)
+{
+	struct seg_shared *sh;
+
+	mutex_lock(&seg_shared_lock);
+	sh = seg_shared;
+	if (sh && kref_get_unless_zero(&sh->ref)) {
+		mutex_unlock(&seg_shared_lock);
+		return sh;
+	}
+	sh = kzalloc(sizeof(*sh), GFP_KERNEL);
+	if (sh) {
+		sh->order = get_order(size);
+		sh->size = size;
+		sh->pages = sh->order <= MAX_PAGE_ORDER ?
+			alloc_pages(GFP_KERNEL | __GFP_ZERO, sh->order) : NULL;
+		if (!sh->pages) {
+			kfree(sh);
+			sh = NULL;
+		} else {
+			kref_init(&sh->ref);
+			seg_shared = sh;
+		}
+	}
+	mutex_unlock(&seg_shared_lock);
+	return sh;
+}
+
 /* Last reference: no file, no mapping is left. */
 static void seg_free(struct kref *ref)
 {
 	struct seg_dev *sd = container_of(ref, struct seg_dev, ref);
 
-	if (sd->local)
+	if (sd->shared) {
+		dma_unmap_page(sd->dev, sd->local_dma, sd->local_size,
+			       DMA_BIDIRECTIONAL);
+		kref_put(&sd->shared->ref, seg_shared_free);
+	} else if (sd->local) {
 		dma_free_coherent(sd->dev, sd->local_size, sd->local,
 				  sd->local_dma);
+	}
 	if (sd->staging)
 		dma_free_coherent(sd->dev, sd->staging_size, sd->staging,
 				  sd->staging_dma);
@@ -136,7 +202,8 @@ static u32 seg_flags_locked(struct seg_dev *sd)
 {
 	return (sd->link_up ? NTB_SEG_LINK_UP : 0) |
 	       (sd->peer_ready ? NTB_SEG_PEER_READY : 0) |
-	       (sd->chan ? NTB_SEG_HAS_DMA : 0) | NTB_SEG_SHARED_EVENTS;
+	       (sd->chan ? NTB_SEG_HAS_DMA : 0) | NTB_SEG_SHARED_EVENTS |
+	       (shared_local ? NTB_SEG_SHARED_LOCAL : 0);
 }
 
 /* Under evlock: events for every open file, or for the next one. */
@@ -164,6 +231,49 @@ static void seg_link_changed(struct seg_dev *sd)
 }
 
 /*
+ * shared_local: map the one segment for this device. Its size is set by the
+ * first device; a device whose window cannot take all of it is refused.
+ */
+static int seg_setup_shared(struct seg_dev *sd, size_t size,
+			    resource_size_t addr_align)
+{
+	struct seg_shared *sh;
+	dma_addr_t dma;
+
+	sh = seg_shared_get(size);
+	if (!sh) {
+		dev_warn(&sd->ntb->dev, "%s: no %zu byte shared segment (at most %lu bytes)\n",
+			 sd->name, size, PAGE_SIZE << MAX_PAGE_ORDER);
+		return -ENOMEM;
+	}
+	if (sh->size > size) {
+		dev_warn(&sd->ntb->dev, "%s: window too small for the %zu byte shared segment\n",
+			 sd->name, sh->size);
+		goto err_put;
+	}
+	dma = dma_map_page(sd->dev, sh->pages, 0, sh->size, DMA_BIDIRECTIONAL);
+	if (dma_mapping_error(sd->dev, dma))
+		goto err_put;
+	if ((addr_align > 1 && (dma & (addr_align - 1))) ||
+	    ntb_mw_set_trans(sd->ntb, SEG_PIDX, SEG_WIDX, dma, sh->size)) {
+		dma_unmap_page(sd->dev, dma, sh->size, DMA_BIDIRECTIONAL);
+		goto err_put;
+	}
+	mutex_lock(&sd->lock);
+	sd->shared = sh;
+	sd->local = page_address(sh->pages);
+	sd->local_dma = dma;
+	sd->local_size = sh->size;
+	mutex_unlock(&sd->lock);
+	dev_info(&sd->ntb->dev, "%s: %zu byte shared segment\n", sd->name, sh->size);
+	return 0;
+
+err_put:
+	kref_put(&sh->ref, seg_shared_free);
+	return -EINVAL;
+}
+
+/*
  * The local segment and the inbound translation, set up at the first link
  * up: ntb_mw_get_align() is only valid then. Kept until the device goes.
  */
@@ -186,6 +296,8 @@ static int seg_setup_local(struct seg_dev *sd)
 	size = rounddown(size, PAGE_SIZE);
 	if (!size)
 		return -EINVAL;
+	if (shared_local)
+		return seg_setup_shared(sd, size, addr_align);
 	p = dma_alloc_coherent(sd->dev, size, &dma, GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
@@ -593,8 +705,13 @@ static int seg_mmap(struct file *filp, struct vm_area_struct *vma)
 	if (off == NTB_SEG_MMAP_LOCAL && sd->local && len <= sd->local_size) {
 		/* the memory stays until the last file (and so mapping) is gone */
 		vma->vm_pgoff = 0;
-		ret = dma_mmap_coherent(sd->dev, vma, sd->local, sd->local_dma,
-					sd->local_size);
+		if (sd->shared)	/* ordinary pages, cached like the others */
+			ret = remap_pfn_range(vma, vma->vm_start,
+					      page_to_pfn(sd->shared->pages),
+					      len, vma->vm_page_prot);
+		else
+			ret = dma_mmap_coherent(sd->dev, vma, sd->local,
+						sd->local_dma, sd->local_size);
 	} else if (off == NTB_SEG_MMAP_REMOTE &&
 		   len <= min_t(u64, sd->out_size, NTB_SEG_MAX_REMOTE)) {
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
