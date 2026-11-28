@@ -39,6 +39,12 @@ The virtual NTB comes from [qemu-ntb](https://github.com/oguzhankynk/qemu-ntb).
 `ntb_seg` uses only the Linux NTB API, so the same module and programs are
 meant for real NTB hardware too (not yet tried on one).
 
+The other end of a link does not have to be Linux: the
+[link protocol](protocol.md) specifies what `ntb_seg` does on the link
+(handshake, windows, doorbells, ordering), and pushseg's
+[NTB protocol](https://github.com/oguzhankynk/pushseg/blob/main/docs/ntb-protocol.md)
+what pushseg keeps in the segments, for a second implementation.
+
 ## Quick start
 
 You need a qemu-ntb checkout next to this one, with its prebuilt bundle
@@ -65,7 +71,7 @@ message path of the device, `NTB_IMPL=ntbd` the vfio-user prototype.
 | `include/uapi/linux/ntb_seg.h` | Its user-space interface (ioctls, mmap offsets, events) |
 | `tools/segtool.c` | A command-line tool on top of it, also used by the tests |
 | `tests/` | Tests that run in both VMs at once |
-| `docs/` | [Tutorial](tutorial.md) and [API reference](api.md) |
+| `docs/` | [Tutorial](tutorial.md), [API reference](api.md) and [link protocol](protocol.md) |
 
 ## Status
 

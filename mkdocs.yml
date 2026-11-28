@@ -19,3 +19,4 @@ nav:
   - Home: index.md
   - Tutorial: tutorial.md
   - API reference: api.md
+  - Link protocol: protocol.md
