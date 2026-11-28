@@ -7,12 +7,21 @@ qemu-ntb is built.
 
 ## 1. Build
 
-Build qemu-ntb first ([getting started](https://github.com/oguzhankynk/qemu-ntb/blob/main/docs/getting-started.md)):
-QEMU with the `qntb` device, the guest kernel, `ntb_hw_qntb` and the
-initramfs. Put it next to this repository, or set `QEMU_NTB` to its path.
+Get qemu-ntb next to this repository (or set `QEMU_NTB` to its path) with
+its prebuilt bundle: QEMU with the `qntb` device, the guest kernel,
+`ntb_hw_qntb`, the initramfs and a kit to build modules for the guest
+kernel. A [source build](https://github.com/oguzhankynk/qemu-ntb/blob/main/docs/getting-started.md)
+works the same way.
 
 ```sh
-make -C kmod            # ntb_seg.ko, against qemu-ntb's guest kernel
+git clone https://github.com/oguzhankynk/qemu-ntb ../qemu-ntb
+../qemu-ntb/scripts/get-prebuilt.sh
+```
+
+Then build this repository's module and tool:
+
+```sh
+make -C kmod            # ntb_seg.ko, against qemu-ntb's guest kernel (or its kit)
 make -C tools           # segtool, linked statically
 ```
 

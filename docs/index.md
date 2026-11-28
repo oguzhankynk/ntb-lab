@@ -33,12 +33,15 @@ on real NTB hardware.
 
 ## Quick start
 
-You need a built qemu-ntb checkout next to this one (its
-[getting started](https://github.com/oguzhankynk/qemu-ntb/blob/main/docs/getting-started.md)
-page: QEMU with the device, the guest kernel and `ntb_hw_qntb`).
+You need a qemu-ntb checkout next to this one, with its prebuilt bundle
+(QEMU with the device, the guest kernel, `ntb_hw_qntb` and a kit to build
+modules for that kernel) or a
+[source build](https://github.com/oguzhankynk/qemu-ntb/blob/main/docs/getting-started.md).
+On an x86-64 Linux host with `gcc`, `make` and a static C library:
 
 ```sh
-git clone https://github.com/oguzhankynk/qemu-ntb ../qemu-ntb   # and build it
+git clone https://github.com/oguzhankynk/qemu-ntb ../qemu-ntb
+../qemu-ntb/scripts/get-prebuilt.sh                             # nothing to build
 scripts/run-test.sh tests/t-seg.sh                              # both VMs, all checks
 ```
 
