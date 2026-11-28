@@ -1,8 +1,26 @@
 # ntb-lab
 
-Two Linux VMs connected by a virtual NTB, and a small kernel module that
-lets ordinary programs use the link: shared memory both ways, doorbells and
-DMA, from user space.
+**Use a PCIe NTB link from ordinary programs.** `ntb_seg` is a small Linux
+kernel module that gives user space shared memory with the other host (both
+ways), doorbells and the NTB's DMA engine, through one device file. This
+repository also has two Linux VMs on a virtual NTB to try it in, a
+tutorial, and tests that run in both VMs at once.
+
+[![release](https://img.shields.io/github/v/release/oguzhankynk/ntb-lab)](https://github.com/oguzhankynk/ntb-lab/releases/latest)
+[![docs](https://img.shields.io/badge/docs-oguzhankynk.github.io%2Fntb--lab-blue)](https://oguzhankynk.github.io/ntb-lab/)
+[![license](https://img.shields.io/badge/license-GPL--2.0%20%2F%20MIT-green)](https://github.com/oguzhankynk/ntb-lab/blob/main/LICENSING.md)
+
+```c
+int fd = open("/dev/ntb_seg0", O_RDWR);
+volatile uint64_t *peer = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                               fd, NTB_SEG_MMAP_REMOTE);     /* the other host's memory */
+peer[0] = 42;                                                /* a plain store lands there */
+uint64_t bell = 1;
+ioctl(fd, NTB_SEG_IOC_RING, &bell);                          /* and wakes it up */
+```
+
+On the other host, `read()` on the same device returns the doorbell, and the
+value is in its own memory (`NTB_SEG_MMAP_LOCAL`), read with a plain load.
 
 ```mermaid
 flowchart LR
@@ -18,18 +36,8 @@ flowchart LR
 ```
 
 The virtual NTB comes from [qemu-ntb](https://github.com/oguzhankynk/qemu-ntb).
-`ntb_seg` uses only the Linux NTB API, so the same module and programs work
-on real NTB hardware.
-
-## What is here
-
-| Path | Contents |
-|---|---|
-| `kmod/ntb_seg.c` | The kernel module: `/dev/ntb_segN` per NTB device |
-| `include/uapi/linux/ntb_seg.h` | Its user-space interface (ioctls, mmap offsets, events) |
-| `tools/segtool.c` | A command-line tool on top of it, also used by the tests |
-| `tests/` | Tests that run in both VMs at once |
-| `docs/` | [Tutorial](tutorial.md) and [API reference](api.md) |
+`ntb_seg` uses only the Linux NTB API, so the same module and programs are
+meant for real NTB hardware too (not yet tried on one).
 
 ## Quick start
 
@@ -48,6 +56,16 @@ scripts/run-test.sh tests/t-seg.sh                              # both VMs, all 
 `run-test.sh` builds the module and `segtool`, starts two VMs through the
 qemu-ntb harness and runs the test in both. `FAST_MW=off` uses the slower
 message path of the device, `NTB_IMPL=ntbd` the vfio-user prototype.
+
+## What is here
+
+| Path | Contents |
+|---|---|
+| `kmod/ntb_seg.c` | The kernel module: `/dev/ntb_segN` per NTB device |
+| `include/uapi/linux/ntb_seg.h` | Its user-space interface (ioctls, mmap offsets, events) |
+| `tools/segtool.c` | A command-line tool on top of it, also used by the tests |
+| `tests/` | Tests that run in both VMs at once |
+| `docs/` | [Tutorial](tutorial.md) and [API reference](api.md) |
 
 ## Status
 
@@ -110,6 +128,14 @@ analysis), one laptop:
 
 Both columns use the same virtual NTB; the TCP column goes through
 `ntb_transport` without DMA. Every run agrees with the reference.
+
+## Related projects
+
+| Project | What it is |
+|---|---|
+| [qemu-ntb](https://github.com/oguzhankynk/qemu-ntb) | The virtual PCIe NTB for QEMU these VMs use; runs the Linux NTB stack unmodified |
+| [pushseg](https://github.com/oguzhankynk/pushseg) | Push-only data transfer between processes and machines; its `ntb` backend runs on `ntb_seg` |
+| [gridlane](https://github.com/oguzhankynk/gridlane) | Layered data distribution for parallel programs; runs over NTB through pushseg |
 
 ## License
 
