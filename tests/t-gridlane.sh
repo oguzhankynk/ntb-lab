@@ -38,8 +38,11 @@ modprobe ntb_transport && modprobe ntb_netdev || fail "ntb_netdev"
 sleep 1
 IF=$(ls /sys/class/net | grep -vxF -f /tmp/net.before | head -n 1)
 ip addr add $IP/24 dev $IF && ip link set $IF up && ip link set lo up
+# the netdev's carrier comes with ntb_transport's link (both ends loaded)
+i=0; until [ "$(cat /sys/class/net/$IF/carrier 2>/dev/null)" = 1 ]; do
+    i=$((i + 1)); [ $i -gt 600 ] && break; sleep 0.1; done
 i=0; until ping -c 1 -W 1 $PIP > /dev/null 2>&1; do
-    i=$((i + 1)); [ $i -gt 60 ] && break; done
+    i=$((i + 1)); [ $i -gt 120 ] && break; done
 ping -c 1 -W 1 $PIP > /dev/null 2>&1 && pass "TCP/IP over NTB link 2 ($IF)" || fail "no ping over $IF"
 $SHARE/segtool wait-ready 30 && pass "ntb_seg on NTB link 1" || fail "ntb_seg not ready"
 

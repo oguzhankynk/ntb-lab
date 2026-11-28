@@ -161,6 +161,9 @@ over its `ntb` backend; set `PUSHSEG` to a pushseg checkout.
 `tests/t-psmulti.sh` runs three pushseg processes per VM over the same
 link.
 
+`MESH=3 scripts/run-test.sh tests/t-mesh-seg.sh` runs on three VMs with a
+link between every two; see [a mesh of VMs](index.md#a-mesh-of-vms).
+
 
 ```sh
 scripts/run-test.sh tests/t-seg.sh              # QEMU device, fast windows

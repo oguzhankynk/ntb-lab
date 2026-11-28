@@ -32,7 +32,9 @@ if [ -n "${PUSHSEG:-}" ]; then
     g++ -std=c++17 -O2 -static -pthread -I"$PUSHSEG/include" -o "$ROOT/build/psmulti" \
         "$ROOT/tools/psmulti.cpp" "$ROOT/build/pushseg/src/libpushseg.a"
     EXTRA="$EXTRA $ROOT/build/pushseg/examples/pushseg_pingpong $ROOT/build/psnotify"
-    EXTRA="$EXTRA $ROOT/build/psmulti"
+    g++ -std=c++17 -O2 -static -pthread -I"$PUSHSEG/include" -o "$ROOT/build/psmesh" \
+        "$ROOT/tools/psmesh.cpp" "$ROOT/build/pushseg/src/libpushseg.a"
+    EXTRA="$EXTRA $ROOT/build/psmulti $ROOT/build/psmesh"
 fi
 # GRIDLANE: a gridlane checkout; its Gray-Scott apps are built statically
 # against the PUSHSEG checkout (which needs the ntb backend)

@@ -22,6 +22,7 @@ acknowledges) and set `NTB_SEG_PEER_READY`.
 |---|---|---|
 | `seg_size` | 1 MiB | Local segment size; capped by the memory window size |
 | `staging_size` | 1 MiB | DMA staging buffer; 0 disables DMA |
+| `shared_local` | 0 | 1: every NTB device of the node gets the same local segment (one per node instead of one per device); for a node with several links. At most 4 MiB (one page allocation); a device whose window cannot take it is refused |
 
 ## mmap
 
@@ -74,6 +75,18 @@ for the next one to open; so one tool after another (`segtool ring`, then
 `segtool wait-db`) loses nothing. The segments and the
 staging buffer are shared: the processes divide them among themselves, as
 pushseg's `ntb` backend does with its `processes` option.
+
+## Several links
+
+A node with several NTB links (a mesh, or an NTB switch with one device per
+peer) has one `/dev/ntb_segN` per link. Each has its own remote segment,
+doorbells and DMA staging buffer. With `shared_local=1` they all have one
+local segment (`NTB_SEG_SHARED_LOCAL` in `flags`): every peer writes into the
+same memory, so an application can let any peer write anywhere in it.
+Mapping `NTB_SEG_MMAP_LOCAL` through any of the devices gives that memory.
+Each link comes up, goes down and counts its `link_gen` on its own. Which
+device leads to which peer: `/sys/class/misc/ntb_segN/device` is the NTB
+device, whose parent is the PCI function.
 
 ## Ordering
 

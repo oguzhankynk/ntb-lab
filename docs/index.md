@@ -69,8 +69,9 @@ message path of the device, `NTB_IMPL=ntbd` the vfio-user prototype.
 
 ## Status
 
-`tests/t-seg.sh`, `t-pushseg.sh`, `t-psmulti.sh` and `t-gridlane.sh` pass (the last needs the
-QEMU device). `t-seg.sh` runs on all three: the QEMU device with fast windows,
+All tests pass: `tests/t-seg.sh`, `t-pushseg.sh`, `t-psmulti.sh` and
+`t-gridlane.sh` on two VMs, and the mesh tests below on three (the gridlane
+tests need the QEMU device). `t-seg.sh` runs on all three: the QEMU device with fast windows,
 without them, and `ntbd`. It checks the handshake, CPU and DMA transfers in
 both directions with data verification, doorbells, round-trip latency,
 throughput, and the peer unloading and reloading the module while the other
@@ -128,6 +129,47 @@ analysis), one laptop:
 
 Both columns use the same virtual NTB; the TCP column goes through
 `ntb_transport` without DMA. Every run agrees with the reference.
+
+## A mesh of VMs
+
+With qemu-ntb's `run-mesh.sh`, three (or more) VMs get an NTB link between
+every two: each VM has one NTB device per peer, the way a node sees an NTB
+switch with one device per peer or a set of two-port NTB cards. `ntb_seg`
+with `shared_local=1` gives all of a node's devices one local segment, and
+pushseg's `ntb` backend uses all links at once, finding by itself which node
+is behind which link.
+
+```sh
+MESH=3 scripts/run-test.sh tests/t-mesh-seg.sh
+MESH=3 PUSHSEG=/path/to/pushseg scripts/run-test.sh tests/t-mesh-pushseg.sh
+MESH=3 MESH_NET=1 GRIDLANE=/path/to/gridlane PUSHSEG=/path/to/pushseg \
+    scripts/run-test.sh tests/t-mesh-gridlane.sh
+```
+
+- `t-mesh-seg.sh`: every VM writes into every peer with the CPU and with DMA;
+  the owner finds all writers' data in its one segment; one VM reloads the
+  module and the links between the others do not notice.
+- `t-mesh-pushseg.sh`: two pushseg processes per VM, each sending
+  notifications with data to all four processes on the other VMs; then a and
+  c keep talking while b reloads `ntb_seg` (their traffic does not notice),
+  and everyone again after the reload.
+- `t-mesh-gridlane.sh`: the Gray-Scott demonstrator on three VMs (3 targets ×
+  1 application × 4 workers), the data plane between the workers on the
+  three NTB links, the control plane on a separate virtual network
+  (`MESH_NET`). It agrees with the reference.
+
+The first two pass on the QEMU device with and without fast windows and on
+`ntbd`; the gridlane test runs on the QEMU device. Gray-Scott, 128 × 128
+cells, 400 steps, 12 workers:
+
+| Setup | Data plane on NTB | Data plane on TCP (virtio-net) |
+|---|---|---|
+| QEMU device, fast windows | 108 ms | 402 ms |
+| QEMU device, message path | 4449 ms | 334 ms |
+
+On the message path every store into a window is a message between the two
+QEMUs, so a plain virtual network is faster; with fast windows the NTB data
+plane is about four times faster.
 
 ## Related projects
 
