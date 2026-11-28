@@ -111,4 +111,4 @@ Both columns use the same virtual NTB; the TCP column goes through
 ## License
 
 The kernel module and its header are GPL-2.0-only (the header with the
-Linux syscall note); `segtool`, scripts and docs are MIT. See `LICENSE`.
+Linux syscall note); `segtool`, scripts and docs are MIT. See [LICENSING.md](https://github.com/oguzhankynk/ntb-lab/blob/main/LICENSING.md).
