@@ -5,6 +5,7 @@ repo_url: https://github.com/oguzhankynk/ntb-lab
 strict: true
 theme:
   name: material
+  custom_dir: theme
   features: [navigation.sections, content.code.copy]
 markdown_extensions:
   - admonition
@@ -21,3 +22,7 @@ nav:
   - Tutorial: tutorial.md
   - API reference: api.md
   - Link protocol: protocol.md
+hooks:
+  - scripts/mkdocs_hooks.py
+extra:
+  home_title: "ntb-lab: shared memory, doorbells and DMA between two Linux VMs over a virtual NTB"

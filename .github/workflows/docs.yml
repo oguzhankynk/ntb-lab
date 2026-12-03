@@ -2,7 +2,7 @@ name: docs
 on:
   push:
     branches: [main]
-    paths: ["docs/**", "mkdocs.yml"]
+    paths: ["docs/**", "mkdocs.yml", "theme/**", "scripts/mkdocs_hooks.py"]
   workflow_dispatch:
 permissions:
   contents: read
