@@ -1,5 +1,6 @@
 site_name: ntb-lab
 site_description: Two Linux VMs on a virtual NTB, and user-space access to it
+site_url: https://oguzhankynk.github.io/ntb-lab/
 repo_url: https://github.com/oguzhankynk/ntb-lab
 strict: true
 theme:
